@@ -1,7 +1,8 @@
 // Command casttrace runs the CastTrace transcript API and loads data into its database.
 //
 //	casttrace serve                      run the HTTP API (applies database migrations first)
-//	casttrace ingest --data DIR [--show S]  load a PodcastData folder into the database
+//	casttrace ingest [--data s3://bucket/prefix|DIR] [--show S] [--full]
+//	                                     build the database from PodcastData (the S3 store, or a local copy)
 //	casttrace migrate                    apply database migrations only
 //	casttrace version
 //
@@ -13,6 +14,8 @@
 //	CASTTRACE_ALLOW_ANONYMOUS  "true" to serve without keys (only when CASTTRACE_API_KEYS is empty)
 //	CASTTRACE_CORS_ORIGINS     comma-separated browser origins allowed to call the API ("*" for any)
 //	CASTTRACE_MIGRATE          "false" to skip migrations when serving
+//	CASTTRACE_DATA             default for ingest --data (e.g. s3://casttrace.io-bucket/casttrace/PodcastData)
+//	AWS_PROFILE, AWS_REGION    for an s3:// source; credentials are found like the AWS CLI finds them
 package main
 
 import (
@@ -66,7 +69,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: casttrace serve | ingest --data DIR [--show NAME] | migrate | version")
+	fmt.Fprintln(os.Stderr, "usage: casttrace serve | ingest --data s3://bucket/prefix|DIR [--show NAME] [--full] | migrate | version")
 }
 
 func openDB(ctx context.Context) (*store.Store, error) {
@@ -150,13 +153,18 @@ func serve(ctx context.Context, log *slog.Logger) error {
 
 func runIngest(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
-	data := fs.String("data", "", "PodcastData folder to load (required)")
+	data := fs.String("data", os.Getenv("CASTTRACE_DATA"), "PodcastData to load: s3://bucket/prefix (the data store) or a local folder")
 	shows := fs.String("show", "", "only these shows: folder names or slugs, comma-separated")
+	full := fs.Bool("full", false, "re-read every file, not only the ones that changed since the last run")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *data == "" {
-		return errors.New("ingest needs --data DIR (the PodcastData folder)")
+		return errors.New("ingest needs --data s3://bucket/prefix (or a local PodcastData folder), or CASTTRACE_DATA")
+	}
+	src, err := ingest.OpenSource(*data)
+	if err != nil {
+		return err
 	}
 	s, err := openDB(ctx)
 	if err != nil {
@@ -173,7 +181,8 @@ func runIngest(ctx context.Context, args []string) error {
 		}
 	}
 	start := time.Now()
-	st, err := ingest.Run(ctx, s.DB, ingest.Options{DataRoot: *data, Shows: only, Log: os.Stdout})
+	fmt.Printf("ingest from %s%s\n", src.Name(), map[bool]string{true: " (full: every file)", false: ""}[*full])
+	st, err := ingest.Run(ctx, s.DB, ingest.Options{Source: src, Shows: only, Full: *full, Log: os.Stdout})
 	fmt.Printf("ingest: %s in %s\n", st, time.Since(start).Round(time.Millisecond))
 	return err
 }

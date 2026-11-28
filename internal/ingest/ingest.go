@@ -1,4 +1,5 @@
-// Package ingest loads a CastTrace PodcastData folder into the database.
+// Package ingest builds the database from PodcastData: the S3 data store (s3://bucket/prefix) or a
+// local copy of it. The database is derived data: everything in it can be rebuilt from there.
 //
 // For every show folder that has a catalog_all.json it upserts the podcast, every catalog episode,
 // and every transcript found in:
@@ -6,7 +7,9 @@
 //	<Show>/audio_pipeline/metadata/NNNN.json   CastTrace audio pipeline (named speakers)
 //	<Show>/metadata/NNNN.json                  downloaded transcripts (when they contain segments)
 //
-// Re-running is safe: unchanged rows are left alone (transcripts are compared by content hash).
+// Re-running is cheap. Each transcript file's S3 ETag (or size and modification time) is recorded,
+// so unchanged files are not even downloaded again, and unchanged rows are never rewritten. Full
+// re-reads everything (after a change to how transcripts are built, or to repair the database).
 package ingest
 
 import (
@@ -17,45 +20,76 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
-	"os"
-	"path/filepath"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"casttrace.io/api/internal/store"
 )
 
+// FileFormat is recorded with every ingested file. Raise it when buildTranscript changes what it
+// stores, so the next run re-reads every file instead of skipping the unchanged ones.
+const FileFormat = 2
+
 // Options controls a run.
 type Options struct {
-	DataRoot string   // the PodcastData folder
+	Source   Source   // where PodcastData lives (OpenSource("s3://...") or DirSource(folder))
+	DataRoot string   // shorthand for Source: DirSource(DataRoot)
 	Shows    []string // limit to these folders or slugs (empty: all)
+	Full     bool     // re-read every file, even unchanged ones
+	Workers  int      // parallel downloads (default 8)
 	Log      io.Writer
 }
 
 // Stats counts what a run did.
 type Stats struct {
-	Podcasts, Episodes, EpisodesChanged     int
-	Transcripts, TranscriptsChanged, Errors int
+	Podcasts, Episodes, EpisodesChanged int
+	Transcripts, TranscriptsChanged     int // transcript files read, and how many changed a row
+	Unchanged                           int // files skipped because they did not change since the last run
+	Errors                              int // unreadable files
 }
 
 func (s Stats) String() string {
-	return fmt.Sprintf("%d podcasts | %d episodes (%d new or changed) | %d transcripts (%d new or changed) | %d files skipped",
-		s.Podcasts, s.Episodes, s.EpisodesChanged, s.Transcripts, s.TranscriptsChanged, s.Errors)
+	return fmt.Sprintf("%d podcasts | %d episodes (%d new or changed) | %d transcripts read (%d new or changed), %d files unchanged | %d files skipped",
+		s.Podcasts, s.Episodes, s.EpisodesChanged, s.Transcripts, s.TranscriptsChanged, s.Unchanged, s.Errors)
 }
 
-// Run ingests every show under opts.DataRoot.
+func (s *Stats) add(o Stats) {
+	s.Podcasts += o.Podcasts
+	s.Episodes += o.Episodes
+	s.EpisodesChanged += o.EpisodesChanged
+	s.Transcripts += o.Transcripts
+	s.TranscriptsChanged += o.TranscriptsChanged
+	s.Unchanged += o.Unchanged
+	s.Errors += o.Errors
+}
+
+// Run ingests every show in the source.
 func Run(ctx context.Context, db *sql.DB, opts Options) (Stats, error) {
 	var total Stats
 	if opts.Log == nil {
 		opts.Log = io.Discard
 	}
-	entries, err := os.ReadDir(opts.DataRoot)
+	if opts.Workers <= 0 {
+		opts.Workers = 8
+	}
+	src := opts.Source
+	if src == nil {
+		if opts.DataRoot == "" {
+			return total, errors.New("ingest: no source")
+		}
+		src = DirSource(opts.DataRoot)
+	}
+	shows, err := src.Shows(ctx)
 	if err != nil {
 		return total, err
 	}
@@ -63,34 +97,43 @@ func Run(ctx context.Context, db *sql.DB, opts Options) (Stats, error) {
 	for _, s := range opts.Shows {
 		want[strings.ToLower(s)] = true
 	}
-	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || strings.HasPrefix(e.Name(), "_") {
+	// --show values that are not folder names may be slugs; only then are other catalogs read.
+	slugsLeft := len(want) > 0
+	if slugsLeft {
+		left := map[string]bool{}
+		for k := range want {
+			left[k] = true
+		}
+		for _, name := range shows {
+			delete(left, strings.ToLower(name))
+		}
+		slugsLeft = len(left) > 0
+	}
+	for _, name := range shows {
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 			continue
 		}
-		dir := filepath.Join(opts.DataRoot, e.Name())
-		cat, err := readCatalog(dir)
+		folderWanted := len(want) == 0 || want[strings.ToLower(name)]
+		if !folderWanted && !slugsLeft {
+			continue
+		}
+		cat, err := readCatalog(ctx, src, name)
 		if err != nil {
-			if !os.IsNotExist(err) {
-				fmt.Fprintf(opts.Log, "%s: skipped (%v)\n", e.Name(), err)
+			if !errors.Is(err, fs.ErrNotExist) {
+				fmt.Fprintf(opts.Log, "%s: skipped (%v)\n", name, err)
 				total.Errors++
 			}
 			continue
 		}
-		slug := cat.slug(e.Name())
-		if len(want) > 0 && !want[strings.ToLower(e.Name())] && !want[slug] {
+		if !folderWanted && !want[cat.slug(name)] {
 			continue
 		}
-		st, err := show(ctx, db, dir, e.Name(), cat, opts.Log)
+		st, err := show(ctx, db, src, name, cat, opts)
 		if err != nil {
-			return total, fmt.Errorf("%s: %w", e.Name(), err)
+			return total, fmt.Errorf("%s: %w", name, err)
 		}
-		fmt.Fprintf(opts.Log, "%s: %s\n", e.Name(), st)
-		total.Podcasts += st.Podcasts
-		total.Episodes += st.Episodes
-		total.EpisodesChanged += st.EpisodesChanged
-		total.Transcripts += st.Transcripts
-		total.TranscriptsChanged += st.TranscriptsChanged
-		total.Errors += st.Errors
+		fmt.Fprintf(opts.Log, "%s: %s\n", name, st)
+		total.add(st)
 	}
 	return total, nil
 }
@@ -131,8 +174,8 @@ func (f *flexInt) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-func readCatalog(dir string) (*catalog, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "catalog_all.json"))
+func readCatalog(ctx context.Context, src Source, show string) (*catalog, error) {
+	b, err := src.Read(ctx, show, "catalog_all.json")
 	if err != nil {
 		return nil, err
 	}
@@ -390,9 +433,79 @@ func str(p *string) string {
 
 // --- one show -----------------------------------------------------------------------------------
 
-func show(ctx context.Context, db *sql.DB, dir, folder string, cat *catalog, log io.Writer) (Stats, error) {
+var transcriptDirs = []struct {
+	dir      string
+	pipeline bool
+}{{"audio_pipeline/metadata", true}, {"metadata", false}}
+
+type fetched struct {
+	file   File
+	number int64
+	meta   *metaFile
+	t      store.Transcript
+	ok     bool // has a transcript (bookkeeping files have none)
+	err    error
+}
+
+// fetchAll downloads and parses files with a few workers; results keep the input order.
+func fetchAll(ctx context.Context, src Source, show string, files []File, pipeline []bool, workers int) []fetched {
+	out := make([]fetched, len(files))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < min(workers, max(1, len(files))); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				f := fetched{file: files[i]}
+				b, err := src.Read(ctx, show, files[i].Path)
+				var m metaFile
+				if err == nil {
+					err = json.Unmarshal(b, &m)
+				}
+				if err == nil {
+					f.meta = &m
+					f.t, f.ok, err = buildTranscript(&m, pipeline[i])
+					f.number = int64(m.Episode)
+					if f.number == 0 {
+						f.number, _ = strconv.ParseInt(strings.TrimSuffix(path.Base(files[i].Path), ".json"), 10, 64)
+					}
+				}
+				f.err = err
+				out[i] = f
+			}
+		}()
+	}
+	for i := range files {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	return out
+}
+
+func show(ctx context.Context, db *sql.DB, src Source, folder string, cat *catalog, opts Options) (Stats, error) {
 	var st Stats
+	log := opts.Log
 	s := store.Store{DB: db}
+
+	// Which transcript files changed since the last run? Listing is cheap; downloading is not.
+	var files []File
+	var pipeline []bool
+	for _, d := range transcriptDirs {
+		listed, err := src.List(ctx, folder, d.dir)
+		if err != nil {
+			return st, fmt.Errorf("list %s: %w", d.dir, err)
+		}
+		sort.Slice(listed, func(i, j int) bool { return listed[i].Path < listed[j].Path })
+		for _, f := range listed {
+			if ok, _ := path.Match("[0-9]*.json", path.Base(f.Path)); ok {
+				files = append(files, f)
+				pipeline = append(pipeline, d.pipeline)
+			}
+		}
+	}
+
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return st, err
@@ -404,17 +517,38 @@ func show(ctx context.Context, db *sql.DB, dir, folder string, cat *catalog, log
 	}
 	st.Podcasts = 1
 
+	seen := map[string]string{}
+	if !opts.Full {
+		if seen, err = s.IngestedFiles(ctx, tx, pid, FileFormat); err != nil {
+			return st, err
+		}
+	}
+	var todo []File
+	var todoPipeline []bool
+	for i, f := range files {
+		if seen[f.Path] == f.Tag {
+			st.Unchanged++
+			continue
+		}
+		todo = append(todo, f)
+		todoPipeline = append(todoPipeline, pipeline[i])
+	}
+	results := fetchAll(ctx, src, folder, todo, todoPipeline, opts.Workers)
+	if err := ctx.Err(); err != nil {
+		return st, err
+	}
+
 	// Episodes: the catalog first, then any transcript whose episode the catalog does not list.
 	var eps []store.Episode
 	keyOf := map[int64]string{} // episode number -> stable key
-	seen := map[string]int64{}  // stable key -> episode number that claimed it
+	claimed := map[string]int64{}
 	add := func(e store.Episode) {
-		if prev, dup := seen[e.StableKey]; dup {
+		if prev, dup := claimed[e.StableKey]; dup {
 			fmt.Fprintf(log, "  episodes %d and %d share id %s; keeping %d\n", prev, e.Number, e.StableKey, prev)
 			keyOf[e.Number] = e.StableKey
 			return
 		}
-		seen[e.StableKey] = e.Number
+		claimed[e.StableKey] = e.Number
 		keyOf[e.Number] = e.StableKey
 		eps = append(eps, e)
 	}
@@ -440,51 +574,24 @@ func show(ctx context.Context, db *sql.DB, dir, folder string, cat *catalog, log
 		add(store.Episode{StableKey: stableKey(e.StableKey, e.GUID, e.EpisodeURL, n), Number: n, GUID: e.GUID,
 			Title: titleOr(e.Title, n), PublishedAt: pub, EpisodeURL: e.EpisodeURL, AudioURL: e.AudioURL})
 	}
-
-	type pending struct {
-		number int64
-		file   string
-		t      store.Transcript
-	}
-	var transcripts []pending
-	for _, src := range []struct {
-		sub      string
-		pipeline bool
-	}{{filepath.Join("audio_pipeline", "metadata"), true}, {"metadata", false}} {
-		files, err := filepath.Glob(filepath.Join(dir, src.sub, "[0-9]*.json"))
-		if err != nil {
-			return st, err
+	record := map[string]string{} // files to remember as ingested
+	var good []fetched
+	for _, f := range results {
+		if f.err != nil {
+			fmt.Fprintf(log, "  skip %s: %v\n", f.file.Path, f.err)
+			st.Errors++
+			continue
 		}
-		sort.Strings(files)
-		for _, f := range files {
-			b, err := os.ReadFile(f)
-			var m metaFile
-			if err == nil {
-				err = json.Unmarshal(b, &m)
-			}
-			var t store.Transcript
-			ok := false
-			if err == nil {
-				t, ok, err = buildTranscript(&m, src.pipeline)
-			}
-			if err != nil {
-				fmt.Fprintf(log, "  skip %s: %v\n", f, err)
-				st.Errors++
-				continue
-			}
-			if !ok {
-				continue // crawler bookkeeping without a transcript
-			}
-			n := int64(m.Episode)
-			if n == 0 {
-				n, _ = strconv.ParseInt(strings.TrimSuffix(filepath.Base(f), ".json"), 10, 64)
-			}
-			if _, known := keyOf[n]; !known {
-				add(store.Episode{StableKey: stableKey("", m.GUID, m.EpisodeURL, n), Number: n, GUID: m.GUID,
-					Title: titleOr(m.Title, n), PublishedAt: isoTime(m.PublishedAt), EpisodeURL: m.EpisodeURL, AudioURL: m.AudioURL})
-			}
-			transcripts = append(transcripts, pending{n, f, t})
+		if !f.ok { // crawler bookkeeping without a transcript
+			record[f.file.Path] = f.file.Tag
+			continue
 		}
+		m := f.meta
+		if _, known := keyOf[f.number]; !known {
+			add(store.Episode{StableKey: stableKey("", m.GUID, m.EpisodeURL, f.number), Number: f.number, GUID: m.GUID,
+				Title: titleOr(m.Title, f.number), PublishedAt: isoTime(m.PublishedAt), EpisodeURL: m.EpisodeURL, AudioURL: m.AudioURL})
+		}
+		good = append(good, f)
 	}
 
 	changed, err := s.UpsertEpisodes(ctx, tx, pid, eps)
@@ -500,19 +607,23 @@ func show(ctx context.Context, db *sql.DB, dir, folder string, cat *catalog, log
 	if err != nil {
 		return st, err
 	}
-	for _, p := range transcripts {
-		eid := ids[keyOf[p.number]]
+	for _, f := range good {
+		eid := ids[keyOf[f.number]]
 		st.Transcripts++
-		if hashes[store.TranscriptKey{EpisodeID: eid, Source: p.t.Source}] == p.t.ContentHash {
-			continue // unchanged: don't send it again
+		record[f.file.Path] = f.file.Tag
+		if hashes[store.TranscriptKey{EpisodeID: eid, Source: f.t.Source}] == f.t.ContentHash {
+			continue
 		}
-		ch, err := s.UpsertTranscript(ctx, tx, eid, p.t)
+		ch, err := s.UpsertTranscript(ctx, tx, eid, f.t)
 		if err != nil {
-			return st, fmt.Errorf("transcript %s: %w", p.file, err)
+			return st, fmt.Errorf("transcript %s: %w", f.file.Path, err)
 		}
 		if ch {
 			st.TranscriptsChanged++
 		}
+	}
+	if err := s.RecordIngestedFiles(ctx, tx, pid, record, FileFormat); err != nil {
+		return st, err
 	}
 	return st, tx.Commit()
 }

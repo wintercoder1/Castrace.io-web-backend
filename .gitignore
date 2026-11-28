@@ -1,4 +1,5 @@
 bin/
 .env
 *.pem
-deploy/aws.env
+# Deployment notes, scripts and settings for the hosted instance: kept out of git on purpose.
+private/

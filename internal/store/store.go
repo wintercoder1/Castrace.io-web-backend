@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -171,6 +172,51 @@ func (s Store) TranscriptHashes(ctx context.Context, q Querier, podcastID int64)
 		out[k] = h
 	}
 	return out, rows.Err()
+}
+
+// IngestedFiles returns path -> tag for a podcast's files that ingest loaded with this format.
+func (s Store) IngestedFiles(ctx context.Context, q Querier, podcastID int64, format int) (map[string]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT path, tag FROM ingested_files WHERE podcast_id = $1 AND format = $2`, podcastID, format)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var p, t string
+		if err := rows.Scan(&p, &t); err != nil {
+			return nil, err
+		}
+		out[p] = t
+	}
+	return out, rows.Err()
+}
+
+// RecordIngestedFiles remembers files as loaded (path -> tag), a few hundred per statement.
+func (s Store) RecordIngestedFiles(ctx context.Context, q Querier, podcastID int64, files map[string]string, format int) error {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for start := 0; start < len(paths); start += episodeBatch {
+		batch := paths[start:min(start+episodeBatch, len(paths))]
+		var b strings.Builder
+		b.WriteString(`INSERT INTO ingested_files (podcast_id, path, tag, format) VALUES `)
+		args := []any{podcastID, format}
+		for i, p := range batch {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "($1::bigint, $%d::text, $%d::text, $2::int)", len(args)+1, len(args)+2)
+			args = append(args, p, files[p])
+		}
+		b.WriteString(` ON CONFLICT (podcast_id, path) DO UPDATE SET tag = EXCLUDED.tag, format = EXCLUDED.format, updated_at = now()`)
+		if _, err := q.ExecContext(ctx, b.String(), args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Transcript is a transcript as written by ingest; the JSON fields are already encoded.

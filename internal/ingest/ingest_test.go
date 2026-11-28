@@ -2,12 +2,21 @@ package ingest
 
 import (
 	"context"
+	"crypto/md5"
+	"database/sql"
 	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 
+	"casttrace.io/api/internal/s3"
 	"casttrace.io/api/internal/store"
 	"casttrace.io/api/internal/testdb"
 )
@@ -178,6 +187,7 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Stats{Podcasts: 2, Episodes: 6, EpisodesChanged: 6, Transcripts: 5, TranscriptsChanged: 5, Errors: 1}
+	// 7 transcript files: 5 transcripts, 1 bookkeeping file without one, 1 malformed (Lex_Style 0002)
 	if st != want {
 		t.Fatalf("first run %+v, want %+v\n%s", st, want, log.String())
 	}
@@ -185,13 +195,18 @@ func TestRun(t *testing.T) {
 		t.Errorf("the malformed file is not reported:\n%s", log.String())
 	}
 
-	// Nothing changed: nothing written.
+	// Nothing changed: no transcript file is read again (only the malformed one, which is retried).
 	st, err = Run(ctx, d, Options{DataRoot: root})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.EpisodesChanged != 0 || st.TranscriptsChanged != 0 || st.Transcripts != 5 {
-		t.Errorf("second run %+v", st)
+	// (5 episodes: Lex_Style's episode 7 is only known from its transcript file, which was skipped; it stays in the database)
+	if want := (Stats{Podcasts: 2, Episodes: 5, Unchanged: 6, Errors: 1}); st != want {
+		t.Errorf("second run %+v, want %+v", st, want)
+	}
+	// --full reads everything again but still writes nothing.
+	if st, _ = Run(ctx, d, Options{DataRoot: root, Full: true}); st.Transcripts != 5 || st.TranscriptsChanged != 0 || st.Unchanged != 0 {
+		t.Errorf("full run %+v", st)
 	}
 
 	// A renamed speaker and a retitled episode are picked up; only those rows change.
@@ -205,7 +220,7 @@ func TestRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.EpisodesChanged != 1 || st.TranscriptsChanged != 1 {
+	if st.EpisodesChanged != 1 || st.TranscriptsChanged != 1 || st.Transcripts != 1 || st.Unchanged != 5 {
 		t.Errorf("third run %+v", st)
 	}
 
@@ -226,8 +241,170 @@ func TestRun(t *testing.T) {
 	// --show limits the run to the named shows (folder or slug).
 	for _, only := range [][]string{{"lex_style"}, {"Lex_Style"}} {
 		st, err = Run(ctx, d, Options{DataRoot: root, Shows: only})
-		if err != nil || st.Podcasts != 1 || st.Episodes != 3 {
+		if err != nil || st.Podcasts != 1 || st.Episodes != 2 {
 			t.Errorf("--show %v: %+v %v", only, st, err)
 		}
+	}
+}
+
+// fakeS3 serves a folder the way S3 does (path-style ListObjectsV2 and GetObject), counting GETs.
+type fakeS3 struct {
+	root, bucket, prefix string
+	mu                   sync.Mutex
+	gets                 []string
+}
+
+func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential=AKIDTEST/") {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	bucket, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	if bucket != f.bucket {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if key == "" {
+		q := r.URL.Query()
+		prefix, delim := q.Get("prefix"), q.Get("delimiter")
+		type obj struct{ Key, ETag string }
+		var res struct {
+			XMLName        xml.Name `xml:"ListBucketResult"`
+			Contents       []obj
+			CommonPrefixes []struct{ Prefix string }
+		}
+		seen := map[string]bool{}
+		filepath.Walk(f.root, func(p string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() {
+				return err
+			}
+			rel, _ := filepath.Rel(f.root, p)
+			k := f.prefix + filepath.ToSlash(rel)
+			if !strings.HasPrefix(k, prefix) {
+				return nil
+			}
+			if rest := k[len(prefix):]; delim != "" && strings.Contains(rest, delim) {
+				if d := prefix + rest[:strings.Index(rest, delim)+1]; !seen[d] {
+					seen[d] = true
+					res.CommonPrefixes = append(res.CommonPrefixes, struct{ Prefix string }{d})
+				}
+				return nil
+			}
+			b, _ := os.ReadFile(p)
+			res.Contents = append(res.Contents, obj{k, fmt.Sprintf(`"%x"`, md5.Sum(b))})
+			return nil
+		})
+		xml.NewEncoder(w).Encode(res)
+		return
+	}
+	f.mu.Lock()
+	f.gets = append(f.gets, strings.TrimPrefix(key, f.prefix))
+	f.mu.Unlock()
+	b, err := os.ReadFile(filepath.Join(f.root, filepath.FromSlash(strings.TrimPrefix(key, f.prefix))))
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	w.Header().Set("ETag", fmt.Sprintf(`"%x"`, md5.Sum(b)))
+	w.Write(b)
+}
+
+func (f *fakeS3) takeGets() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g := f.gets
+	f.gets = nil
+	sort.Strings(g)
+	return g
+}
+
+func TestRunFromS3(t *testing.T) {
+	d := testdb.New(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	copyTree(t, fixtures, root)
+	fake := &fakeS3{root: root, bucket: "casttrace.io-bucket", prefix: "casttrace/PodcastData/"}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	c := &s3.Client{Bucket: fake.bucket, Region: "us-east-1", Endpoint: srv.URL, HTTP: srv.Client()}
+	c.SetCredentials(s3.Credentials{AccessKeyID: "AKIDTEST", SecretAccessKey: "x"})
+	src := &S3Source{Client: c, Prefix: "casttrace/PodcastData/"}
+	if src.Name() != "s3://casttrace.io-bucket/casttrace/PodcastData/" {
+		t.Error(src.Name())
+	}
+
+	st, err := Run(ctx, d, Options{Source: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Stats{Podcasts: 2, Episodes: 6, EpisodesChanged: 6, Transcripts: 5, TranscriptsChanged: 5, Errors: 1}); st != want {
+		t.Fatalf("first run from S3 %+v, want %+v", st, want)
+	}
+	if got := len(fake.takeGets()); got != 2+7+1 { // 2 catalogs + 7 transcript files + No_Catalog's missing catalog
+		t.Errorf("first run downloaded %d files", got)
+	}
+
+	// Unchanged: only the catalogs (and the malformed file, which is retried) are downloaded.
+	st, _ = Run(ctx, d, Options{Source: src})
+	if st.Unchanged != 6 || st.Transcripts != 0 {
+		t.Errorf("second run %+v", st)
+	}
+	if got := strings.Join(fake.takeGets(), " "); got != "Demo_Show/catalog_all.json Lex_Style/catalog_all.json Lex_Style/metadata/0002.json No_Catalog/catalog_all.json" {
+		t.Errorf("second run downloaded %s", got)
+	}
+
+	// One transcript renamed in S3: only that file is downloaded and rewritten.
+	p := filepath.Join(root, "Demo_Show/audio_pipeline/metadata/0002.json")
+	b, _ := os.ReadFile(p)
+	os.WriteFile(p, []byte(strings.ReplaceAll(string(b), "Alice Host", "Alice H.")), 0o644)
+	st, _ = Run(ctx, d, Options{Source: src, Shows: []string{"demo_show"}})
+	if st.Podcasts != 1 || st.Transcripts != 1 || st.TranscriptsChanged != 1 || st.Unchanged != 3 {
+		t.Errorf("third run %+v", st)
+	}
+	if got := strings.Join(fake.takeGets(), " "); got != "Demo_Show/audio_pipeline/metadata/0002.json Demo_Show/catalog_all.json" {
+		t.Errorf("third run downloaded %s", got) // demo_show matches the folder Demo_Show: no other catalog is read
+	}
+	tr, err := store.Store{DB: d}.GetTranscript(ctx, mustEpisode(t, d, "demo_show", "2"), "")
+	if err != nil || !strings.Contains(string(tr.Speakers), "Alice H.") {
+		t.Errorf("renamed transcript not loaded: %s %v", tr.Speakers, err)
+	}
+
+	// A folder filter needs no other catalog; a value that is no folder name may be a slug, so
+	// then the catalogs are read to look for it.
+	Run(ctx, d, Options{Source: src, Shows: []string{"Lex_Style"}})
+	if got := strings.Join(fake.takeGets(), " "); got != "Lex_Style/catalog_all.json Lex_Style/metadata/0002.json" {
+		t.Errorf("folder filter downloaded %s", got)
+	}
+	if st, _ = Run(ctx, d, Options{Source: src, Shows: []string{"no_such_show"}}); st.Podcasts != 0 {
+		t.Errorf("unknown show: %+v", st)
+	}
+	if got := strings.Join(fake.takeGets(), " "); got != "Demo_Show/catalog_all.json Lex_Style/catalog_all.json No_Catalog/catalog_all.json" {
+		t.Errorf("slug search downloaded %s", got)
+	}
+}
+
+func mustEpisode(t *testing.T, d *sql.DB, slug, ref string) int64 {
+	t.Helper()
+	s := store.Store{DB: d}
+	p, err := s.GetPodcast(context.Background(), slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := s.GetEpisode(context.Background(), p.ID, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e.ID
+}
+
+func TestOpenSource(t *testing.T) {
+	if s, err := OpenSource("s3://casttrace.io-bucket/casttrace/PodcastData"); err != nil || s.Name() != "s3://casttrace.io-bucket/casttrace/PodcastData/" {
+		t.Errorf("%v %v", s, err)
+	}
+	if s, err := OpenSource(fixtures); err != nil || s.Name() != fixtures {
+		t.Errorf("%v %v", s, err)
+	}
+	if _, err := OpenSource("/no/such/folder"); err == nil {
+		t.Error("missing folder accepted")
 	}
 }

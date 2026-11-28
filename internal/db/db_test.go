@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,7 +54,7 @@ func TestMigrateOnceAndAgain(t *testing.T) {
 	d := freshDB(t)
 	ctx := context.Background()
 	applied, err := db.Migrate(ctx, d)
-	if err != nil || len(applied) != 1 || applied[0] != "0001_init.sql" {
+	if err != nil || strings.Join(applied, ",") != "0001_init.sql,0002_ingested_files.sql" {
 		t.Fatalf("first run: %v %v", applied, err)
 	}
 	applied, err = db.Migrate(ctx, d)

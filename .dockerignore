@@ -1,5 +1,6 @@
 .git
 bin/
 testdata/
+private/
 *.md
 !README.md
