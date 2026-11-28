@@ -1,0 +1,59 @@
+{
+ "episode": 1,
+ "title": "Newest episode",
+ "guid": "guid-1",
+ "published_at": "2026-11-20T10:00:00+00:00",
+ "speakers": {
+  "SPEAKER_00": {
+   "name": "Alice Host",
+   "source": "voice_match",
+   "seconds": 61.26,
+   "best_voice": "Alice Host",
+   "best_score": 0.91,
+   "score": 0.91
+  },
+  "SPEAKER_01": {
+   "name": null,
+   "source": null,
+   "seconds": 12.0,
+   "best_voice": "Alice Host",
+   "best_score": 0.2,
+   "score": null
+  },
+  "SPEAKER_02": {
+   "name": "Bob Guest",
+   "source": "manual",
+   "seconds": 30.04
+  }
+ },
+ "provenance": {
+  "tool": "casttrace_audio_pipeline",
+  "method": "D"
+ },
+ "segments": [
+  {
+   "text": " Welcome to the show. ",
+   "speaker": "Alice Host",
+   "source_speaker_label": "SPEAKER_00",
+   "timestamp": "00:00:00",
+   "start": 0.0,
+   "end": 4.5
+  },
+  {
+   "text": "Thanks <for> having me & all.",
+   "speaker": "Bob Guest",
+   "source_speaker_label": "SPEAKER_02",
+   "timestamp": "00:00:04",
+   "start": 4.5,
+   "end": 9.25
+  },
+  {
+   "text": "Unknown voice here.",
+   "speaker": null,
+   "source_speaker_label": "SPEAKER_01",
+   "timestamp": "00:00:09",
+   "start": 9.25,
+   "end": 3725.0004
+  }
+ ]
+}

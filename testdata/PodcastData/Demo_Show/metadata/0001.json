@@ -1,0 +1,23 @@
+{
+ "episode": "1",
+ "title": "Newest episode",
+ "source": "official",
+ "episode_url": "https://example.com/1",
+ "segments": [
+  {
+   "speaker": "ALICE",
+   "start_seconds": 0.0,
+   "end_seconds": 5.0,
+   "timestamp": "00:00:00",
+   "text": "Welcome to the show.",
+   "source": "official"
+  },
+  {
+   "speaker": "BOB",
+   "start_seconds": 5.0,
+   "end_seconds": 9.0,
+   "text": "Thanks for having me.",
+   "source": "official"
+  }
+ ]
+}

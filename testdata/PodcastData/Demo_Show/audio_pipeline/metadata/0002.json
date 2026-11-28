@@ -1,0 +1,21 @@
+{
+ "episode": 2,
+ "title": "Middle episode",
+ "speakers": {
+  "SPEAKER_00": {
+   "name": "Alice Host",
+   "source": "voice_match",
+   "seconds": 10,
+   "score": 0.88
+  }
+ },
+ "segments": [
+  {
+   "text": "Just me today.",
+   "speaker": "Alice Host",
+   "source_speaker_label": "SPEAKER_00",
+   "start": 1,
+   "end": 2
+  }
+ ]
+}

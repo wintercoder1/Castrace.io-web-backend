@@ -1,0 +1,14 @@
+{
+ "episode": 7,
+ "guid": "https://lex.example/?p=7",
+ "title": "Not in the catalog",
+ "published_at": "2020-01-01T00:00:00Z",
+ "segments": [
+  {
+   "speaker": "Lex",
+   "start_seconds": 0,
+   "end_seconds": 3,
+   "text": "Hello there."
+  }
+ ]
+}

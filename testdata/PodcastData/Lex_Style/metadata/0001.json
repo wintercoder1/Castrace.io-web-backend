@@ -1,0 +1,21 @@
+{
+ "episode": 1,
+ "source": "whisper_huggingface",
+ "title": "Talk One",
+ "segments": [
+  {
+   "speaker": null,
+   "start_seconds": 0.0,
+   "end_seconds": 5.68,
+   "text": "The following is a conversation.",
+   "source": "whisper_huggingface"
+  },
+  {
+   "speaker": null,
+   "start_seconds": 5.68,
+   "end_seconds": 10.88,
+   "text": "It is a test.",
+   "source": "whisper_huggingface"
+  }
+ ]
+}

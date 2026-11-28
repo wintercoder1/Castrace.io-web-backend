@@ -1,0 +1,4 @@
+bin/
+.env
+*.pem
+deploy/aws.env
