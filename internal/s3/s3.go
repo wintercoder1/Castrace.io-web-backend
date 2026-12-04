@@ -69,7 +69,10 @@ var ErrNotFound = errors.New("s3: no such key")
 func New(bucket string) (*Client, error) {
 	prof := profile()
 	region := firstNonEmpty(os.Getenv("AWS_REGION"), os.Getenv("AWS_DEFAULT_REGION"), sharedValue(configFile(), "profile "+prof, prof, "region"), "us-east-1")
-	c := &Client{Bucket: bucket, Region: region, HTTP: &http.Client{Timeout: 5 * time.Minute},
+	// Redirects are not followed: S3 answers a request for the wrong region with the bucket's real
+	// region, and do() re-signs for it (a followed redirect would also drop the Authorization header).
+	hc := &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c := &Client{Bucket: bucket, Region: region, HTTP: hc,
 		Endpoint: firstNonEmpty(os.Getenv("AWS_ENDPOINT_URL_S3"), os.Getenv("AWS_ENDPOINT_URL"))}
 	c.load = func(ctx context.Context) (Credentials, error) { return findCredentials(ctx, prof) }
 	return c, nil
@@ -97,7 +100,33 @@ func (c *Client) endpoint() string {
 	if c.Endpoint != "" {
 		return strings.TrimRight(c.Endpoint, "/")
 	}
-	return "https://s3." + c.Region + ".amazonaws.com"
+	return "https://s3." + c.region() + ".amazonaws.com"
+}
+
+func (c *Client) region() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Region
+}
+
+// bucketRegion is the region S3 says the bucket is in, when a request went to the wrong one:
+// 301 PermanentRedirect (or 307) with x-amz-bucket-region, or 400 AuthorizationHeaderMalformed
+// naming the expected region.
+func bucketRegion(res *http.Response) string {
+	switch res.StatusCode {
+	case http.StatusMovedPermanently, http.StatusTemporaryRedirect, http.StatusBadRequest:
+	default:
+		return ""
+	}
+	if r := res.Header.Get("X-Amz-Bucket-Region"); r != "" {
+		return r
+	}
+	b, _ := io.ReadAll(io.LimitReader(res.Body, 8192))
+	var e struct{ Code, Region string }
+	if xml.Unmarshal(b, &e) == nil && (e.Code == "AuthorizationHeaderMalformed" || e.Code == "PermanentRedirect") {
+		return e.Region
+	}
+	return ""
 }
 
 func (c *Client) credentials(ctx context.Context) (Credentials, error) {
@@ -131,6 +160,7 @@ func (c *Client) SetCredentials(cr Credentials) {
 // do sends a signed GET for key with query, retrying network errors and 5xx responses.
 func (c *Client) do(ctx context.Context, key string, query url.Values) (*http.Response, error) {
 	var last error
+	moved := false
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
 			select {
@@ -154,10 +184,19 @@ func (c *Client) do(ctx context.Context, key string, query url.Values) (*http.Re
 		if err != nil {
 			return nil, err
 		}
-		Sign(req, cr, c.Region, "s3", time.Now().UTC())
+		region := c.region()
+		Sign(req, cr, region, "s3", time.Now().UTC())
 		res, err := c.HTTP.Do(req)
 		if err != nil {
 			last = err
+			continue
+		}
+		if r := bucketRegion(res); r != "" && r != region && !moved {
+			res.Body.Close()
+			c.mu.Lock()
+			c.Region = r
+			c.mu.Unlock()
+			moved, attempt = true, attempt-1 // retry at once, signed for the bucket's region
 			continue
 		}
 		if res.StatusCode >= 500 {

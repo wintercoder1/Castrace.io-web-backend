@@ -489,3 +489,96 @@ func (s Store) GetTranscript(ctx context.Context, episodeID int64, source string
 	}
 	return d, err
 }
+
+// --- reads for search ----------------------------------------------------------------------------
+
+// EpisodeRef names an episode the way the search index does: podcast slug and stable key.
+type EpisodeRef struct{ Podcast, Key string }
+
+// EpisodeBrief is the part of an episode a search result shows.
+type EpisodeBrief struct {
+	PodcastSlug, PodcastTitle string
+	Key                       string
+	Number                    int64
+	Title, PublishedAt        string
+	EpisodeURL, AudioURL      string
+}
+
+// valuesList writes "($1::text, $2::text), ..." for pairs and returns the arguments.
+func valuesList(b *strings.Builder, pairs [][2]string) []any {
+	args := make([]any, 0, 2*len(pairs))
+	for i, p := range pairs {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(b, "($%d::text, $%d::text)", len(args)+1, len(args)+2)
+		args = append(args, p[0], p[1])
+	}
+	return args
+}
+
+// EpisodesByRef returns the current details of the given episodes in one query; episodes that are
+// not in the database (not ingested yet, or removed) are missing from the map.
+func (s Store) EpisodesByRef(ctx context.Context, refs []EpisodeRef) (map[EpisodeRef]EpisodeBrief, error) {
+	out := map[EpisodeRef]EpisodeBrief{}
+	seen := map[EpisodeRef]bool{}
+	var pairs [][2]string
+	for _, r := range refs {
+		if !seen[r] && r.Podcast != "" && r.Key != "" {
+			seen[r] = true
+			pairs = append(pairs, [2]string{r.Podcast, r.Key})
+		}
+	}
+	if len(pairs) == 0 {
+		return out, nil
+	}
+	var b strings.Builder
+	b.WriteString(`SELECT p.slug, p.title, e.stable_key, e.number, e.title, ` + ts("e.published_at") + `, e.episode_url, e.audio_url
+		FROM (VALUES `)
+	args := valuesList(&b, pairs)
+	b.WriteString(`) v(slug, key) JOIN podcasts p ON p.slug = v.slug JOIN episodes e ON e.podcast_id = p.id AND e.stable_key = v.key`)
+	rows, err := s.DB.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var e EpisodeBrief
+		var pub, eurl, aurl sql.NullString
+		if err := rows.Scan(&e.PodcastSlug, &e.PodcastTitle, &e.Key, &e.Number, &e.Title, &pub, &eurl, &aurl); err != nil {
+			return nil, err
+		}
+		e.PublishedAt, e.EpisodeURL, e.AudioURL = pub.String, eurl.String, aurl.String
+		out[EpisodeRef{e.PodcastSlug, e.Key}] = e
+	}
+	return out, rows.Err()
+}
+
+// PodcastTitles returns slug -> title for the given slugs that exist.
+func (s Store) PodcastTitles(ctx context.Context, slugs []string) (map[string]string, error) {
+	out := map[string]string{}
+	var pairs [][2]string
+	for _, sl := range slugs {
+		pairs = append(pairs, [2]string{sl, ""})
+	}
+	if len(pairs) == 0 {
+		return out, nil
+	}
+	var b strings.Builder
+	b.WriteString(`SELECT p.slug, p.title FROM (VALUES `)
+	args := valuesList(&b, pairs)
+	b.WriteString(`) v(slug, unused) JOIN podcasts p ON p.slug = v.slug`)
+	rows, err := s.DB.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var slug, title string
+		if err := rows.Scan(&slug, &title); err != nil {
+			return nil, err
+		}
+		out[slug] = title
+	}
+	return out, rows.Err()
+}

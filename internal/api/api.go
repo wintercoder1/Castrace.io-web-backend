@@ -8,6 +8,7 @@
 //	GET /v1/podcasts/{podcast}/episodes[?limit&offset&order&all]
 //	GET /v1/podcasts/{podcast}/episodes/{episode}              {episode}: id (stable) or number
 //	GET /v1/podcasts/{podcast}/episodes/{episode}/transcript[?format=json|text|vtt&source=]
+//	GET /v1/search?q=[&model=small|large&podcast=&from=&to=&speaker=&limit=&group=chunk|episode]
 package api
 
 import (
@@ -25,17 +26,20 @@ import (
 	"strings"
 	"time"
 
+	"casttrace.io/api/internal/search"
 	"casttrace.io/api/internal/store"
 )
 
 // Server serves the API from a store.
 type Server struct {
-	Store          store.Store
-	APIKeys        []string // accepted keys; empty with AllowAnonymous serves without keys
-	AllowAnonymous bool
-	CORSOrigins    []string // allowed browser origins ("*" for any); empty: no CORS headers
-	Log            *slog.Logger
-	QueryTimeout   time.Duration
+	Store              store.Store
+	APIKeys            []string // accepted keys; empty with AllowAnonymous serves without keys
+	AllowAnonymous     bool
+	CORSOrigins        []string // allowed browser origins ("*" for any); empty: no CORS headers
+	Log                *slog.Logger
+	QueryTimeout       time.Duration
+	Search             *search.Client // nil: /v1/search answers 503 search_unavailable
+	SearchDefaultModel string         // model when the request names none ("small" if empty)
 }
 
 const (
@@ -65,13 +69,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/podcasts/{podcast}/episodes", s.episodes)
 	mux.HandleFunc("GET /v1/podcasts/{podcast}/episodes/{episode}", s.episode)
 	mux.HandleFunc("GET /v1/podcasts/{podcast}/episodes/{episode}/transcript", s.transcript)
+	mux.HandleFunc("GET /v1/search", s.search)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD, OPTIONS")
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "the API is read-only: use GET")
 			return
 		}
-		writeError(w, http.StatusNotFound, "not_found", "no such endpoint; see /v1/podcasts")
+		writeError(w, http.StatusNotFound, "not_found", "no such endpoint; see /v1/podcasts and /v1/search")
 	})
 	return s.recoverer(s.logger(s.cors(s.auth(gzipper(mux)))))
 }
@@ -450,7 +455,7 @@ func (s *Server) logger(next http.Handler) http.Handler {
 		if (r.URL.Path == "/healthz" || r.URL.Path == "/readyz") && sw.status == http.StatusOK {
 			return // load balancer health checks would drown the log
 		}
-		s.Log.Info("request", "method", r.Method, "path", r.URL.Path, "query", r.URL.RawQuery, "status", sw.status,
+		s.Log.Info("request", "method", r.Method, "path", r.URL.Path, "query", redactSearch(r), "status", sw.status,
 			"bytes", sw.bytes, "ms", time.Since(start).Milliseconds())
 	})
 }

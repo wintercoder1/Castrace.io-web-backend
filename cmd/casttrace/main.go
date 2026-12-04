@@ -15,6 +15,12 @@
 //	CASTTRACE_CORS_ORIGINS     comma-separated browser origins allowed to call the API ("*" for any)
 //	CASTTRACE_MIGRATE          "false" to skip migrations when serving
 //	CASTTRACE_DATA             default for ingest --data (e.g. s3://casttrace.io-bucket/casttrace/PodcastData)
+//	CASTTRACE_OPENAI_API_KEY   search: OpenAI key for embedding queries (OPENAI_API_KEY also works)
+//	CASTTRACE_QDRANT_URL       search: Qdrant's address, e.g. http://172.31.4.156:6333 (private IP)
+//	CASTTRACE_QDRANT_API_KEY   search: Qdrant's API key (QDRANT__SERVICE__API_KEY on the Qdrant box)
+//	CASTTRACE_SEARCH_DEFAULT_MODEL  small (default) or large: the model when a request names none
+//	CASTTRACE_OPENAI_BASE_URL  search: another OpenAI-compatible endpoint (default https://api.openai.com/v1)
+//	                           Without the OpenAI key and Qdrant URL, /v1/search answers 503.
 //	AWS_PROFILE, AWS_REGION    for an s3:// source; credentials are found like the AWS CLI finds them
 package main
 
@@ -35,6 +41,7 @@ import (
 	"casttrace.io/api/internal/api"
 	"casttrace.io/api/internal/db"
 	"casttrace.io/api/internal/ingest"
+	"casttrace.io/api/internal/search"
 	"casttrace.io/api/internal/store"
 )
 
@@ -135,6 +142,7 @@ func serve(ctx context.Context, log *slog.Logger) error {
 		return fmt.Errorf("bad PORT %q", port)
 	}
 	app := &api.Server{Store: *s, APIKeys: keys, AllowAnonymous: anon, CORSOrigins: list("CASTTRACE_CORS_ORIGINS"), Log: log}
+	app.Search, app.SearchDefaultModel = searchClient(log)
 	srv := &http.Server{Addr: ":" + port, Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
 	errc := make(chan error, 1)
@@ -149,6 +157,36 @@ func serve(ctx context.Context, log *slog.Logger) error {
 	sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return srv.Shutdown(sctx)
+}
+
+// searchClient builds the search client from the environment. A missing or half-done setup is logged
+// and leaves search off (503) rather than stopping the whole API.
+func searchClient(log *slog.Logger) (*search.Client, string) {
+	key := os.Getenv("CASTTRACE_OPENAI_API_KEY")
+	if key == "" {
+		key = os.Getenv("OPENAI_API_KEY")
+	}
+	qurl := os.Getenv("CASTTRACE_QDRANT_URL")
+	def := os.Getenv("CASTTRACE_SEARCH_DEFAULT_MODEL")
+	if def == "" {
+		def = "small"
+	}
+	if key == "" && qurl == "" {
+		log.Info("search off: set CASTTRACE_OPENAI_API_KEY and CASTTRACE_QDRANT_URL to turn it on")
+		return nil, def
+	}
+	if _, ok := search.Models[def]; !ok {
+		log.Error("search off: CASTTRACE_SEARCH_DEFAULT_MODEL must be one of "+strings.Join(search.ModelNames(), ", "), "got", def)
+		return nil, def
+	}
+	c, err := search.New(search.Config{OpenAIKey: key, OpenAIBase: os.Getenv("CASTTRACE_OPENAI_BASE_URL"),
+		QdrantURL: qurl, QdrantKey: os.Getenv("CASTTRACE_QDRANT_API_KEY")})
+	if err != nil {
+		log.Error("search off", "err", err.Error())
+		return nil, def
+	}
+	log.Info("search on", "qdrant", qurl, "default_model", def, "models", strings.Join(search.ModelNames(), ","))
+	return c, def
 }
 
 func runIngest(ctx context.Context, args []string) error {

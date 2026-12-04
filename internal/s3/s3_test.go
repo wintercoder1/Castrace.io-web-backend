@@ -287,3 +287,47 @@ func TestContainerCredentialsAndRefresh(t *testing.T) {
 		t.Errorf("not refreshed: %+v", cr)
 	}
 }
+
+func TestFollowsTheBucketRegion(t *testing.T) {
+	for _, style := range []string{"301 header", "400 xml"} {
+		t.Run(style, func(t *testing.T) {
+			var regions []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, scope, _ := strings.Cut(r.Header.Get("Authorization"), "Credential=AKIDTEST/")
+				region := strings.Split(scope, "/")[1]
+				regions = append(regions, region)
+				if region != "us-east-2" {
+					if style == "301 header" {
+						w.Header().Set("X-Amz-Bucket-Region", "us-east-2")
+						w.WriteHeader(http.StatusMovedPermanently)
+						fmt.Fprint(w, "<Error><Code>PermanentRedirect</Code><Message>use the right endpoint</Message></Error>")
+					} else {
+						w.WriteHeader(http.StatusBadRequest)
+						fmt.Fprint(w, "<Error><Code>AuthorizationHeaderMalformed</Code><Message>the region 'us-east-1' is wrong; expecting 'us-east-2'</Message><Region>us-east-2</Region></Error>")
+					}
+					return
+				}
+				w.Header().Set("ETag", `"abc"`)
+				fmt.Fprint(w, "hello")
+			}))
+			defer srv.Close()
+			c := &Client{Bucket: "casttrace.io-bucket", Region: "us-east-1", Endpoint: srv.URL, HTTP: srv.Client()}
+			c.SetCredentials(Credentials{AccessKeyID: "AKIDTEST", SecretAccessKey: "x"})
+			b, _, err := c.Get(context.Background(), "k")
+			if err != nil || string(b) != "hello" || strings.Join(regions, ",") != "us-east-1,us-east-2" {
+				t.Fatalf("%q %v %v", b, err, regions)
+			}
+			c.Get(context.Background(), "k") // later requests go straight to the right region
+			if strings.Join(regions, ",") != "us-east-1,us-east-2,us-east-2" || c.region() != "us-east-2" {
+				t.Errorf("%v", regions)
+			}
+		})
+	}
+	c := &Client{Bucket: "b", Region: "us-east-2"}
+	if c.endpoint() != "https://s3.us-east-2.amazonaws.com" {
+		t.Error(c.endpoint())
+	}
+	if c, _ := New("b"); c.HTTP.CheckRedirect == nil {
+		t.Error("redirects must not be followed")
+	}
+}

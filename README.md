@@ -34,6 +34,8 @@ New shows appear automatically: the podcast list is a table that grows as shows 
 
 ## The API
 
+**[docs/API.md](docs/API.md)** is the full reference: every endpoint, field and error, plus TypeScript types and notes for building a frontend.
+
 Send the key as `Authorization: Bearer <key>` or `X-API-Key: <key>`. Responses are JSON (gzip when asked), and errors look like `{"error":{"code":"…","message":"…"}}`.
 
 | Endpoint | Returns |
@@ -42,49 +44,9 @@ Send the key as `Authorization: Bearer <key>` or `X-API-Key: <key>`. Responses a
 | `GET /v1/podcasts/{podcast}` | one podcast with episode and transcript counts |
 | `GET /v1/podcasts/{podcast}/episodes` | transcribed episodes, newest first. Optional: `?limit=50` (max 500), `&offset=0`, `&order=oldest`, `&all=true` (also episodes without a transcript) |
 | `GET /v1/podcasts/{podcast}/episodes/{episode}` | one episode; `{episode}` is its `id` or its `number` |
-| `GET /v1/podcasts/{podcast}/episodes/{episode}/transcript` | the transcript. `?format=json` (default), `text` or `vtt` (WebVTT subtitles with `<v Speaker>` tags); `?source=official` picks a specific transcript when an episode has several |
+| `GET /v1/podcasts/{podcast}/episodes/{episode}/transcript` | the transcript. `?format=json` (default), `text` or `vtt`; `?source=official` picks a specific transcript when an episode has several |
+| `GET /v1/search?q=` | passages across all transcripts closest in meaning to `q`. Optional: `&model=small` or `large`, `&podcast=all_in,the_daily`, `&from=2024-01-01&to=2024-12-31`, `&speaker=`, `&limit=10` (max 50), `&group=episode` |
 | `GET /healthz` · `GET /readyz` | process up · database reachable (no key needed) |
-
-The examples below use the made-up show in `testdata/`.
-
-```bash
-curl -H "Authorization: Bearer $CASTTRACE_API_KEY" https://API/v1/podcasts
-```
-```json
-{"podcasts":[{"slug":"demo_show","title":"Demo Show","episodes":3,"transcribed_episodes":2,
-  "latest_transcribed_episode_at":"2026-11-20T10:00:00Z"}, …]}
-```
-
-```bash
-curl -H "Authorization: Bearer $CASTTRACE_API_KEY" "https://API/v1/podcasts/demo_show/episodes?limit=1"
-```
-```json
-{"podcast":{"slug":"demo_show","title":"Demo Show"},
- "total":2,"limit":1,"offset":0,"next_offset":1,
- "episodes":[{"id":"demo-key-1","number":1,"title":"Newest episode","published_at":"2026-11-20T10:00:00Z",
-   "episode_url":"…","audio_url":"…","transcript_source":"audio_pipeline","transcript_sources":["audio_pipeline","official"],
-   "speakers":["Alice Host","Bob Guest"],"segment_count":3,"word_count":13,"duration_seconds":3725}]}
-```
-
-```bash
-curl -H "Authorization: Bearer $CASTTRACE_API_KEY" https://API/v1/podcasts/demo_show/episodes/demo-key-1/transcript
-```
-```json
-{"podcast":{…},"episode":{…},
- "transcript":{"source":"audio_pipeline","segment_count":3,"word_count":13,"duration_seconds":3725,"updated_at":"…",
-   "speakers":[{"label":"SPEAKER_00","name":"Alice Host","seconds":61.3,"named_by":"voice_match","score":0.91}, …],
-   "segments":[{"start":0,"end":4.5,"speaker":"Alice Host","speaker_label":"SPEAKER_00","text":"Welcome to the show."},
-               {"start":4.5,"end":9.25,"speaker":"Bob Guest","speaker_label":"SPEAKER_02","text":"Thanks for having me."}, …],
-   "provenance":{…}}}
-```
-
-Notes:
-
-- **Episode `id` vs `number`.** An episode's `id` comes from its feed GUID and never changes, so apps should store `id`. `number` is CastTrace's file number. If episodes are ever renumbered, re-running ingest updates `number` in place and every `id` stays the same.
-- **`speaker`** is the speaker's name. It is `null` when the voice wasn't identified; `speaker_label` still tells unknown voices apart.
-- **Transcript preference.** When an episode has several transcripts, the API serves CastTrace's own (`audio_pipeline`) first, then `official`, then the others.
-- **Caching.** Transcript responses carry an `ETag`; send it back as `If-None-Match` to get `304 Not Modified`.
-- **Crawlers.** `GET /robots.txt` asks every crawler to stay out.
 
 ## Run it locally
 
@@ -122,6 +84,10 @@ Each test makes its own throwaway database. Without `CASTTRACE_TEST_PG`, the dat
 | `CASTTRACE_MIGRATE` | `false` = don't migrate at startup. Use it when the server connects as a read-only database user. |
 | `PORT` | default `8080` |
 | `CASTTRACE_DATA` | default for `ingest --data`, e.g. `s3://bucket/PodcastData` |
+| `CASTTRACE_OPENAI_API_KEY` | search: OpenAI key for turning searches into vectors (`OPENAI_API_KEY` also works) |
+| `CASTTRACE_QDRANT_URL` | search: the Qdrant server, e.g. `http://172.31.4.156:6333` (its private address) |
+| `CASTTRACE_QDRANT_API_KEY` | search: Qdrant's API key |
+| `CASTTRACE_SEARCH_DEFAULT_MODEL` | search: `small` (default) or `large`, used when a request doesn't say. Without the OpenAI key and Qdrant URL, `/v1/search` answers `503 search_unavailable` and everything else works as usual. |
 | `AWS_PROFILE`, `AWS_REGION`, `AWS_ENDPOINT_URL_S3` | for an `s3://` source, as with the AWS CLI |
 
 ## Deploying
@@ -140,10 +106,12 @@ Each test makes its own throwaway database. Without `CASTTRACE_TEST_PG`, the dat
 cmd/casttrace/          main: serve | ingest | migrate; driver_pgx.go (production), driver_pgtest.go (-tags pgtest)
 internal/api/           HTTP handlers, auth, gzip, CORS, logging
 internal/store/         every SQL query
+internal/search/        semantic search: OpenAI embeddings for the query, Qdrant for the nearest transcript chunks
 internal/ingest/        PodcastData (S3 or a folder) → database
 internal/s3/            a small S3 reader (Signature V4, no SDK)
 internal/db/            connection + embedded migrations (migrations/*.sql, applied once, in order)
 internal/pgtest/        a tiny test-only Postgres driver (lets the tests run without downloading pgx)
 internal/testdb/        a fresh database per test
+docs/API.md             the API reference for client and frontend developers
 testdata/PodcastData/   small made-up shows used by the tests
 ```
